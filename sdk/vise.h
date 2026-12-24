@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 #define VISE_ABI_MAJOR 1
-#define VISE_ABI_MINOR 5
+#define VISE_ABI_MINOR 10
 
 #if defined(_WIN32)
 #  define VISE_CALL __cdecl
@@ -70,6 +70,21 @@ typedef enum vise_log_level {
     VISE_LOG_ERROR = 4
 } vise_log_level_t;
 
+/* Host log history (ABI 1.7). The host keeps the most recent
+ * VISE_LOG_HISTORY_LINES lines it wrote to its log, each cut to at most
+ * VISE_LOG_HISTORY_LINE_BYTES bytes. */
+#define VISE_LOG_HISTORY_LINES      512u
+#define VISE_LOG_HISTORY_LINE_BYTES 2048u
+
+/* Receives one stored host log line from read_log (ABI 1.7). sequence starts
+ * at 1 and grows by one per line. message is a borrowed UTF-8 view without
+ * the level prefix or line break, valid only for this call. */
+typedef void (VISE_CALL *vise_log_line_fn)(
+    void *user,
+    uint64_t sequence,
+    vise_log_level_t level,
+    vise_str_view_t message);
+
 /* dt_seconds is the time since the previous tick delivered to this callback. */
 typedef void (VISE_CALL *vise_tick_fn)(void *user, double dt_seconds);
 
@@ -111,9 +126,23 @@ enum {
     VISE_TEXT_ALIGN_RIGHT  = 2
 };
 
+/* Weights of the overlay's default typeface for vise_draw_api_v1::draw_text_px
+ * (ABI 1.8). Any other value draws regular. */
+enum {
+    VISE_TEXT_WEIGHT_REGULAR  = 0,
+    VISE_TEXT_WEIGHT_SEMIBOLD = 1,
+    VISE_TEXT_WEIGHT_BOLD     = 2
+};
+
 /* 2D immediate-mode overlay drawing primitives passed to vise_hud_fn (ABI 1.4).
  * Coordinates are in pixels (origin top-left); RGBA channels are 0.0f..1.0f.
  * Borrowed table valid only for the duration of the vise_hud_fn callback. */
+/* Gradient directions for vise_draw_api_v1::draw_rect_gradient (ABI 1.10). */
+enum {
+    VISE_GRADIENT_HORIZONTAL = 0, /* Left (r0..a0) -> Right (r1..a1) */
+    VISE_GRADIENT_VERTICAL   = 1  /* Top (r0..a0) -> Bottom (r1..a1) */
+};
+
 typedef struct vise_draw_api_v1 {
     uint32_t size; /* sizeof(vise_draw_api_v1) */
     void *ctx;
@@ -152,6 +181,66 @@ typedef struct vise_draw_api_v1 {
         float font_scale,
         float *out_width,
         float *out_height);
+
+    /* ABI 1.8: text in the overlay's default typeface at size_px pixels and a
+     * VISE_TEXT_WEIGHT_*, from glyphs rasterised at (or within an eighth of) that
+     * size. A weight is rasterised the first time it is asked for and shows from
+     * the next frame; until then the text is drawn regular. A size that is not
+     * finite and positive draws nothing and measures 0. Present when
+     * size >= offsetof(vise_draw_api_v1, measure_text_px) + sizeof(void *). */
+    void (VISE_CALL *draw_text_px)(
+        void *ctx,
+        float x, float y,
+        vise_str_view_t text,
+        float size_px,
+        int32_t weight,
+        float r, float g, float b, float a,
+        int32_t align);
+
+    void (VISE_CALL *measure_text_px)(
+        void *ctx,
+        vise_str_view_t text,
+        float size_px,
+        int32_t weight,
+        float *out_width,
+        float *out_height);
+
+    /* ABI 1.10: hardware linear gradient rect, clip rect stack, and RGBA
+     * canvas/sprite helpers backed by the DX12 ImGui overlay. Present when
+     * size >= offsetof(vise_draw_api_v1, destroy_canvas) + sizeof(void *). */
+    void (VISE_CALL *draw_rect_gradient)(
+        void *ctx,
+        float x, float y, float w, float h,
+        float r0, float g0, float b0, float a0,
+        float r1, float g1, float b1, float a1,
+        int32_t direction);
+
+    void (VISE_CALL *push_clip_rect)(
+        void *ctx,
+        float x, float y, float w, float h);
+
+    void (VISE_CALL *pop_clip_rect)(
+        void *ctx);
+
+    uint32_t (VISE_CALL *create_canvas)(
+        void *ctx,
+        uint32_t width, uint32_t height);
+
+    int32_t (VISE_CALL *update_canvas)(
+        void *ctx,
+        uint32_t canvas_id,
+        const uint8_t *rgba, size_t byte_len,
+        uint32_t stride_bytes);
+
+    int32_t (VISE_CALL *draw_canvas)(
+        void *ctx,
+        uint32_t canvas_id,
+        float x, float y, float w, float h,
+        float r, float g, float b, float a);
+
+    void (VISE_CALL *destroy_canvas)(
+        void *ctx,
+        uint32_t canvas_id);
 } vise_draw_api_v1;
 
 /* Per-frame 2D overlay / HUD draw callback invoked on the overlay render thread
@@ -201,7 +290,8 @@ typedef struct vise_pause_command_v1 {
 /* Invoked when the player selects (Accept / A) this custom pause menu entry.
  * Return non-zero if the plugin handled the selection (suppressing VISE's
  * default page and the game's cloned Settings action), or 0 to pass through
- * to VISE and the game as usual. */
+ * to VISE and the game for a top-level row. Bundled selections have no
+ * underlying game action. */
 typedef int32_t (VISE_CALL *vise_pause_select_fn)(
     void *user,
     vise_handle_t entry);
@@ -215,14 +305,60 @@ typedef int32_t (VISE_CALL *vise_pause_command_fn)(
     vise_handle_t entry,
     const vise_pause_command_v1 *command);
 
+/* ABI 1.5 callers retain their 48-byte prefix; incomplete tails are ignored. */
+#define VISE_PAUSE_ENTRY_DESC_V15_SIZE 48u
+#define VISE_PAUSE_ENTRY_DESC_ICON_SIZE 64u
+
+typedef enum vise_pause_icon_kind {
+    VISE_PAUSE_ICON_DEFAULT = 0, /* Clone Settings (stock child 5). */
+    VISE_PAUSE_ICON_NONE = 1,    /* NOT_SUPPORTED: no verified hide operation. */
+    VISE_PAUSE_ICON_STOCK = 2,   /* Clone stock child icon_index (0..5), or 6 for stock Quit icon. */
+    VISE_PAUSE_ICON_KEY = 3      /* NOT_SUPPORTED: reserved texture key. */
+} vise_pause_icon_kind_t;
+
+typedef enum vise_pause_entry_flags {
+    VISE_PAUSE_ENTRY_FLAG_NONE = 0u,      /* Default: listed in VISE Plugins */
+    VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL = 1u << 0u /* Place directly at top level of Pause Menu */
+} vise_pause_entry_flags_t;
+
 typedef struct vise_pause_entry_desc_v1 {
-    uint32_t size;                    /* Must be sizeof(vise_pause_entry_desc_v1) */
-    uint32_t flags;                   /* Reserved; must be 0 in ABI 1.5 */
+    uint32_t size;                    /* sizeof, or the ABI 1.5 prefix size */
+    uint32_t flags;                   /* vise_pause_entry_flags_t (0 = default/bundled) */
     vise_str_view_t label;            /* 1..255 UTF-8 bytes, no control characters */
     vise_pause_select_fn on_select;   /* Required: selection callback */
     vise_pause_command_fn on_command; /* Optional: command handler while page active */
     void *user;                       /* Opaque pointer passed to callbacks */
+    /* ABI 1.9: present when size >= VISE_PAUSE_ENTRY_DESC_ICON_SIZE. */
+    uint32_t icon_kind;               /* vise_pause_icon_kind_t */
+    uint32_t icon_index;              /* Stock source child, only for STOCK */
+    uint64_t icon_key;                /* Reserved; KEY is not supported */
 } vise_pause_entry_desc_v1;
+
+/* A hook on one function of the matched game image (ABI 1.6, "hooks"
+ * capability). The function is named by its offset from the image base
+ * (target_image), so no pointer into the game crosses this boundary.
+ *
+ * detour is called in place of the function, on whatever thread the game
+ * calls it from and outside the host's fault guard. It must take the
+ * function's exact arguments and calling convention. *original receives an
+ * address with that same signature that runs the function as it was; it is
+ * written before the hook goes live and stays callable for the life of the
+ * process, after unregister_hook too.
+ *
+ * expected is an optional check that the function is the one the plugin was
+ * built for: registration fails unless the function starts with those bytes. */
+#define VISE_HOOK_MAX_EXPECTED_BYTES 32u
+
+typedef struct vise_hook_desc_v1 {
+    uint32_t size;           /* Must be sizeof(vise_hook_desc_v1) */
+    uint32_t flags;          /* Reserved; must be 0 in ABI 1.6 */
+    uint64_t target_rva;     /* Function entry, relative to the game image base */
+    void *detour;            /* Required: called instead of the function */
+    void **original;         /* Optional: receives the way to call the original */
+    const uint8_t *expected; /* Optional: bytes the function must start with */
+    uint32_t expected_len;   /* 0, or 1..VISE_HOOK_MAX_EXPECTED_BYTES */
+    uint32_t reserved;       /* Must be 0 */
+} vise_hook_desc_v1;
 
 /* Fixed-capacity, allocation-free call context for ABI 1.1 native and
  * typed interface calls. Each 64-bit slot matches an 8-byte RAGE script
@@ -428,12 +564,124 @@ typedef struct vise_host_api_v1 {
         int32_t active);
 
     /* Close this entry's custom settings page and return focus to this same
-     * pause menu entry without unpausing the game. Safe to call from
+     * entry in VISE Plugins or its top-level row without unpausing. Call from
      * on_command (return non-zero to consume Back/B) or from a script tick. */
     vise_status_t (VISE_CALL *return_to_pause_entry)(
         void *ctx,
         vise_handle_t handle);
+
+    /* --- Appended in ABI 1.6 --- */
+
+    /* Hook a function of the matched game image ("hooks" capability; Windows
+     * x64 only). Safe from any thread. Removed automatically on plugin
+     * shutdown or fault quarantine, before vise_plugin_shutdown runs; a hook
+     * that cannot be removed then stays in place but no longer enters the
+     * detour (a call already inside it still finishes there).
+     *
+     * VISE_ERR_INVALID_ARG: a bad descriptor, an offset outside the image, or
+     * a target or detour that is not executable memory.
+     * VISE_ERR_NOT_FOUND: the function does not start with the expected bytes.
+     * VISE_ERR_NOT_SUPPORTED: no "hooks" capability, or the function's first
+     * instructions cannot be moved (the log says why).
+     * VISE_ERR_ALREADY_REGISTERED: a plugin already hooks this function.
+     * VISE_ERR_OUT_OF_MEMORY: no free hook, or no memory near the function.
+     * VISE_ERR_UNAVAILABLE: the hook could not be written just now; retry. */
+    vise_status_t (VISE_CALL *register_hook)(
+        void *ctx,
+        const vise_hook_desc_v1 *desc,
+        vise_handle_t *out_handle);
+
+    /* Remove a hook previously created by register_hook. A call already inside
+     * the detour still finishes there; once it returns VISE_OK no new call
+     * enters the detour. VISE_ERR_UNAVAILABLE means the function
+     * could not be restored just now (something else patched over the hook, or
+     * a thread is inside it); the hook stays in place and the handle stays
+     * valid. */
+    vise_status_t (VISE_CALL *unregister_hook)(
+        void *ctx,
+        vise_handle_t handle);
+
+    /* --- Appended in ABI 1.7 --- */
+
+    /* Read host log lines newer than after_sequence, oldest first ("log_read"
+     * capability). Covers every line the host writes to vise.log, from the
+     * core and from every plugin. fn runs synchronously on the calling thread,
+     * outside host locks; lines it logs arrive on a later call. Pass 0 to read
+     * all stored lines. *out_last_sequence receives the sequence of the last
+     * line delivered, or after_sequence when nothing newer is stored; pass it
+     * back on the next call. A gap between after_sequence and the first line
+     * delivered means older lines left the history before they were read.
+     * Safe from any thread, including init. */
+    vise_status_t (VISE_CALL *read_log)(
+        void *ctx,
+        uint64_t after_sequence,
+        vise_log_line_fn fn,
+        void *user,
+        uint64_t *out_last_sequence);
 } vise_host_api_v1;
+
+/* Pose FK override service (not a vise_host_api_v1 slot). The Luau plugin
+ * exports vise_luau_set_anim_pose_bridge to bind or clear this table. NULL
+ * clears it. A usable table has size >= sizeof(vise_anim_pose_api_v1). */
+#define VISE_SERVICE_ANIM_POSE_V1 "vise.anim_pose.v1"
+
+/* vise_anim_pose_override_v1::flags */
+enum {
+    VISE_ANIM_POSE_WRITE_ROTATION    = 1u << 0, /* rot_x..rot_w is a quaternion */
+    VISE_ANIM_POSE_WRITE_TRANSLATION = 1u << 1, /* pos_x..pos_z */
+    VISE_ANIM_POSE_ADDITIVE          = 1u << 2, /* otherwise replace */
+    VISE_ANIM_POSE_WRITE_SCALE       = 1u << 3  /* scale_x..scale_z */
+};
+
+/* One bone on one ped. ttl_ms == 0 stays until clear_ped / clear_owner.
+ * A positive ttl_ms expires that many milliseconds after set_override.
+ * Callers set size to sizeof(vise_anim_pose_override_v1). A caller that
+ * leaves VISE_ANIM_POSE_WRITE_SCALE clear may still pass the historical
+ * size (offset of scale_x). WRITE_SCALE requires the full struct. The w
+ * lane of the scale float4 is not part of this struct and is left as stored. */
+typedef struct vise_anim_pose_override_v1 {
+    uint32_t size;
+    uint32_t bone;   /* JOAAT32 of the lowercased bone name */
+    uint32_t flags;  /* VISE_ANIM_POSE_* */
+    float weight;    /* 0..1 */
+    float rot_x;
+    float rot_y;
+    float rot_z;
+    float rot_w;
+    float pos_x;
+    float pos_y;
+    float pos_z;
+    int64_t ttl_ms;
+    float scale_x;
+    float scale_y;
+    float scale_z;
+} vise_anim_pose_override_v1;
+
+/* Size-tagged. A table is usable when size >= sizeof(vise_anim_pose_api_v1),
+ * ctx is non-NULL, and every function pointer below is non-NULL.
+ * owner_tag is the caller's cookie; clear_owner drops every override it set. */
+typedef struct vise_anim_pose_api_v1 {
+    uint32_t size;
+    uint32_t reserved; /* must be 0 */
+    void *ctx;
+
+    vise_status_t (VISE_CALL *set_override)(
+        void *ctx,
+        uint64_t ped,
+        uint64_t owner_tag,
+        const vise_anim_pose_override_v1 *override);
+
+    vise_status_t (VISE_CALL *clear_ped)(
+        void *ctx,
+        uint64_t ped);
+
+    vise_status_t (VISE_CALL *clear_owner)(
+        void *ctx,
+        uint64_t owner_tag);
+
+    /* 1 when the pose FK hook is installed, 0 otherwise. */
+    int32_t (VISE_CALL *is_hook_active)(void *ctx);
+} vise_anim_pose_api_v1;
 
 typedef struct vise_plugin_info_v1 {
     uint32_t size;

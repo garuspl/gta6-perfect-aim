@@ -36,9 +36,8 @@ jobs:
       - name: Package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist/pkg/plugins, dist/pkg/scripts | Out-Null
+          New-Item -ItemType Directory -Force dist/pkg/plugins | Out-Null
           Copy-Item build/Release/PerfectAim.asi dist/pkg/plugins
-          Copy-Item scripts/perfect_aim.luau dist/pkg/scripts
           Copy-Item README.md dist/pkg
           Compress-Archive dist/pkg/* "dist/PerfectAim-$env:NAME.zip"
           "PKG=dist/PerfectAim-$env:NAME.zip" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
