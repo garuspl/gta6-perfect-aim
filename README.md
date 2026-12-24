@@ -1,5 +1,7 @@
 # Perfect Aim for GTA VI
 
+![Perfect Aim: a glowing pink reticle with a straight tracer running into the dot at its centre](docs/banner.png)
+
 **Every bullet lands on the dot.** Perfect Aim takes the random spread out of your guns, whether you're aiming
 down the sights or firing from the hip, just like in Max Payne 3. It also swaps the game's 3-line crosshair
 for a clean dot.
