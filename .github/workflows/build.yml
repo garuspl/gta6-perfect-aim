@@ -38,7 +38,9 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist/pkg/plugins | Out-Null
           Copy-Item build/Release/PerfectAim.asi dist/pkg/plugins
-          Copy-Item README.md dist/pkg
+          Copy-Item README.md, LICENSE dist/pkg
+          New-Item -ItemType Directory -Force dist/pkg/sdk | Out-Null   # VISE's licence, where the README says
+          Copy-Item sdk/LICENSE-* dist/pkg/sdk
           Compress-Archive dist/pkg/* "dist/PerfectAim-$env:NAME.zip"
           "PKG=dist/PerfectAim-$env:NAME.zip" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
