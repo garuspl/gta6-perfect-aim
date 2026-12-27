@@ -88,4 +88,9 @@ the tag message as its notes. If the tag has no message, the notes list the comm
 - [VISE](https://github.com/letilav0/VISE) by letilav0 (MIT), whose C ABI header is in `sdk/vise.h` and menu
   extension table in `sdk/vise_menu_ext.h`. The licence is in `sdk/LICENSE-VISE`.
 
+## Licence
+
+Perfect Aim is under the [MIT licence](LICENSE), copyright garuspl. The VISE files in `sdk/` keep their own MIT licence,
+in `sdk/LICENSE-VISE`.
+
 This is a fan-made mod, not affiliated with Rockstar Games.
